@@ -4,28 +4,32 @@ export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   res.setHeader('Content-Type', 'application/json');
-  
+
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
-  
+
   if (req.method !== 'GET') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
   // Return only public configuration (no secret keys)
-  // IMPORTANT: SUPABASE_ANON_KEY (role=anon) is REQUIRED for client-side connections
-  // SUPABASE_SERVICE_ROLE_KEY (role=service_role) will NOT work for browser/Realtime connections
+  // IMPORTANT: SUPABASE_ANON_KEY (role=anon) is REQUIRED for client-side connections.
+  // SUPABASE_SERVICE_ROLE_KEY bypasses RLS and must never reach the browser, so it is
+  // deliberately NOT used as a fallback.
+  const supabaseUrl = process.env.SUPABASE_URL;
   const anonKey = process.env.SUPABASE_ANON_KEY;
-  
-  if (!anonKey) {
-    console.error('❌ SUPABASE_ANON_KEY is not set in Vercel Environment Variables!');
-    console.error('   Please add SUPABASE_ANON_KEY (the key with "role=anon" in JWT) to Vercel dashboard.');
-    console.error('   Current fallback SUPABASE_SERVICE_ROLE_KEY will NOT work for Realtime/WebSocket.');
+
+  if (!supabaseUrl || !anonKey) {
+    console.error('❌ SUPABASE_URL / SUPABASE_ANON_KEY is not set in Vercel Environment Variables!');
+    console.error('   Add SUPABASE_ANON_KEY (the key with "role=anon" in the JWT) to the Vercel dashboard.');
+    return res.status(500).json({
+      error: 'Supabase 공개 설정(SUPABASE_URL, SUPABASE_ANON_KEY)이 서버에 없습니다.',
+    });
   }
-  
+
   return res.status(200).json({
-    supabaseUrl: process.env.SUPABASE_URL,
-    supabaseAnonKey: anonKey || process.env.SUPABASE_SERVICE_ROLE_KEY, // fallback but will fail for Realtime
+    supabaseUrl,
+    supabaseAnonKey: anonKey,
   });
 }

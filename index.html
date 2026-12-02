@@ -453,39 +453,37 @@
         const BAN_STORAGE_KEY = 'lol_ban_champions_v1';
         const FALLBACK_VERSION = '14.14.1';
 
+        // 🔥 티어/랭크/LP → MMR 변환 (DB players 테이블의 calculate_mmr()와 동일한 스케일)
+        //    프론트와 DB(db.sql)의 스케일이 어긋나면 화면 점수와 저장 점수가 달라지므로
+        //    두 곳의 계산식은 항상 함께 수정해야 합니다.
         function calculateMMRFromTier(tier, rank, leaguePoints) {
             const tierUpper = (tier || 'UNRANKED').toUpperCase();
             const rankUpper = (rank || 'IV').toUpperCase();
             const lp = parseInt(leaguePoints) || 0;
-            
-            const tierBaseScores = {
-                'IRON': 0, 'BRONZE': 10, 'SILVER': 20, 'GOLD': 30,
-                'PLATINUM': 40, 'EMERALD': 50, 'DIAMOND': 60,
-                'MASTER': 70, 'GRANDMASTER': 70, 'CHALLENGER': 70,
-                'UNRANKED': 0
-            };
-            
-            const divisionBonus = { 'IV': 0, 'III': 2.5, 'II': 5, 'I': 7.5, '': 0 };
-            const baseScore = tierBaseScores[tierUpper] || 0;
-            
-            if (tierUpper === 'UNRANKED') return 0;
 
-            let finalMmr = 0;
+            const tierBaseScores = {
+                'IRON': 800, 'BRONZE': 900, 'SILVER': 1000, 'GOLD': 1100,
+                'PLATINUM': 1200, 'EMERALD': 1300, 'DIAMOND': 1400,
+                'MASTER': 1600, 'GRANDMASTER': 1800, 'CHALLENGER': 2000
+            };
+
+            const baseScore = tierBaseScores[tierUpper];
+            if (!baseScore) return 1200; // 언랭크 기본값 (db.sql DEFAULT 1200)
+
             if (['MASTER', 'GRANDMASTER', 'CHALLENGER'].includes(tierUpper)) {
-                finalMmr = baseScore + ((lp / 50) * 2.5);
-            } else {
-                finalMmr = baseScore + (divisionBonus[rankUpper] || 0);
+                return Math.round(baseScore + Math.min(lp / 2, 50));
             }
-            
-            return Math.round(finalMmr);
+
+            const divisionBonus = { 'IV': 0, 'III': 25, 'II': 50, 'I': 75 };
+            return Math.round(baseScore + (divisionBonus[rankUpper] || 0));
         }
 
         async function init() {
             window.updateStatus('connecting', '설정 로드 중...');
             try {
                 const resp = await fetch('/api/config');
-                if (!resp.ok) throw new Error('설정 로드 실패');
-                const config = await resp.json();
+                const config = await resp.json().catch(() => ({}));
+                if (!resp.ok) throw new Error(config.error || '설정 로드 실패');
                 
                 if (!config.supabaseUrl || !config.supabaseAnonKey) {
                     throw new Error('Supabase 설정 누락');
@@ -542,22 +540,20 @@
                     p.profile_icon_id = null;
                     sb.from('players').update({ profile_icon_id: null }).eq('id', p.id);
                 }
-                
+
                 if (p.tier === 'LOCKED') p.tier = 'UNRANKED';
 
-                if (!p.puuid) {
-                    p.is_locked = false; 
-                    if (p.losses !== null && p.losses <= -10000) {
-                        p.mmr = Math.abs(p.losses) - 10000;
-                        sb.from('players').update({ mmr: p.mmr, losses: 0 }).eq('id', p.id);
-                    }
+                // 🚨 예전 버전은 losses 컬럼에 -(mmr + 10000)을 넣어 '점수 고정'을 표현했습니다.
+                //    새 스키마(is_locked)로 옮기고 실제 전적(losses)은 0으로 되돌립니다.
+                if (p.losses !== null && p.losses <= -10000) {
+                    const legacyMmr = Math.abs(p.losses) - 10000;
+                    p.mmr = legacyMmr;
+                    p.losses = 0;
+                    p.is_locked = true;
+                    sb.from('players').update({ mmr: legacyMmr, losses: 0, is_locked: true }).eq('id', p.id);
                 } else {
-                    if (p.losses !== null && p.losses <= -10000) {
-                        p.mmr = Math.abs(p.losses) - 10000;
-                        p.is_locked = true;
-                    } else {
-                        p.is_locked = false;
-                    }
+                    // 수동 플레이어(puuid 없음)는 항상 자유 점수 (고정 표시/토글은 라이엇 계정 전용)
+                    p.is_locked = !!p.puuid && p.is_locked === true;
                 }
             });
 
@@ -596,7 +592,7 @@
                 : `<button class="btn-icon mini btn-add-participant" onclick="window.addToParticipants('${p.id}')" title="참가">➕</button>`;
 
             const lockBtn = p.puuid 
-                ? `<button class="btn-icon mini ${p.is_locked ? 'btn-lock' : 'btn-unlock'}" onclick="window.toggleMmrLock('${p.id}', ${p.is_locked}, ${p.mmr})" title="점수 고정">${p.is_locked ? '🔒' : '🔓'}</button>` 
+                ? `<button class="btn-icon mini ${p.is_locked ? 'btn-lock' : 'btn-unlock'}" onclick="window.toggleMmrLock('${p.id}', ${p.is_locked})" title="점수 고정">${p.is_locked ? '🔒' : '🔓'}</button>` 
                 : '';
 
             // 🔥 우측 패널 콤보박스들 (포지션 선택 + 팀 고정)
@@ -794,15 +790,10 @@
             await sb.from('players').update({ role: role }).eq('id', id);
         };
         
-        window.toggleMmrLock = async function(id, isLocked, currentMmr) {
-            if (isLocked) {
-                await sb.from('players').update({ losses: 0 }).eq('id', id);
-                window.showToast('점수 고정이 해제되었습니다.', 'success');
-            } else {
-                const lockValue = -(currentMmr + 10000);
-                await sb.from('players').update({ losses: lockValue }).eq('id', id);
-                window.showToast('점수가 고정되었습니다.', 'success');
-            }
+        window.toggleMmrLock = async function(id, isLocked) {
+            const { error } = await sb.from('players').update({ is_locked: !isLocked }).eq('id', id);
+            if (error) return window.showToast('점수 고정 변경 실패', 'error');
+            window.showToast(isLocked ? '점수 고정이 해제되었습니다.' : '점수가 고정되었습니다.', 'success');
             loadPlayers();
         };
 
@@ -844,14 +835,11 @@
             if (isNaN(mmr)) return window.showToast('숫자를 입력해주세요.', 'warning');
             
             const player = allPlayersCache.find(p => p.id == id);
-            let updateData = {};
+            const updateData = { mmr: mmr };
 
-            if (player && !player.puuid) {
-                updateData = { mmr: mmr };
-            } else {
-                updateData = { losses: -(mmr + 10000) };
-            }
-            
+            // 라이엇 연동 계정은 다음 티어 동기화 때 MMR이 덮어써지므로 수동 고정 처리
+            if (player && player.puuid) updateData.is_locked = true;
+
             const { error } = await sb.from('players').update(updateData).eq('id', id);
             if(error) { window.showToast('수정 실패', 'error'); } 
             else {
@@ -931,8 +919,10 @@
                 if (!summResp.ok) throw new Error('소환사를 찾을 수 없습니다.');
 
                 const puuid = (summData.player || summData).puuid;
+                // 랭크 조회가 실패했다고 기존 랭크/MMR을 UNRANKED·1200으로 덮어쓰면 안 됩니다.
+                let rankFetched = false;
                 let tier = 'UNRANKED', rank = 'IV', leaguePoints = 0, wins = 0, losses = 0;
-                
+
                 try {
                     const rankResp = await fetch('/api/riot/rank', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -941,14 +931,15 @@
                     const rankData = await rankResp.json();
                     if (rankResp.ok) {
                         const rawRank = rankData.rank || rankData;
-                        let soloRank = Array.isArray(rawRank) ? (rawRank.find(r => r.queueType === 'RANKED_SOLO_5x5') || rawRank[0]) : rawRank;
+                        const soloRank = Array.isArray(rawRank) ? (rawRank.find(r => r.queueType === 'RANKED_SOLO_5x5') || rawRank[0]) : rawRank;
+                        rankFetched = true;
                         if (soloRank && soloRank.tier) {
                             tier = soloRank.tier; rank = soloRank.rank || 'IV';
                             leaguePoints = soloRank.leaguePoints || 0;
                             wins = soloRank.wins || 0; losses = soloRank.losses || 0;
                         }
                     }
-                } catch (err) {}
+                } catch (err) { console.warn('랭크 조회 실패', err); }
 
                 const finalGameName = (summData.player || summData).gameName || gameName;
                 const finalTagLine  = (summData.player || summData).tagLine  || tagLine;
@@ -962,12 +953,22 @@
                     }
                 }
 
-                await sb.from('players').update({
+                const updateData = {
                     puuid: puuid, game_name: finalGameName, tag_line: finalTagLine,
-                    profile_icon_id: (summData.player || summData).profileIconId || null,
-                    tier: tier, rank: rank, league_points: leaguePoints, 
-                    wins: wins, losses: losses, mmr: calculateMMRFromTier(tier, rank, leaguePoints)
-                }).eq('id', playerId);
+                    profile_icon_id: (summData.player || summData).profileIconId || null
+                };
+
+                if (rankFetched) {
+                    Object.assign(updateData, {
+                        tier: tier, rank: rank, league_points: leaguePoints,
+                        wins: wins, losses: losses,
+                        mmr: calculateMMRFromTier(tier, rank, leaguePoints),
+                        is_locked: false,
+                        last_rank_update: new Date().toISOString()
+                    });
+                }
+
+                await sb.from('players').update(updateData).eq('id', playerId);
 
                 window.showToast(`연동 성공!`, 'success');
                 loadPlayers();

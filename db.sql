@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS players (
     is_participating BOOLEAN DEFAULT FALSE,        -- Is player in current 10-person pool?
     assigned_team TEXT CHECK (assigned_team IN ('A', 'B', NULL)),  -- Team A, Team B, or unassigned
     lock_team TEXT DEFAULT 'none',                 -- 'none', 'A', 'B' - force player to specific team
+    role TEXT,                                     -- 'top'|'jungle'|'mid'|'adc'|'support'|NULL(자유)
+    is_locked BOOLEAN DEFAULT FALSE,               -- MMR 수동 고정 여부 (예전 losses 인코딩 대체)
     is_host BOOLEAN DEFAULT FALSE,                 -- Room host (can trigger matching)
 
     -- Metadata
@@ -51,19 +53,54 @@ CREATE INDEX IF NOT EXISTS idx_players_assigned_team ON players(assigned_team);
 CREATE INDEX IF NOT EXISTS idx_players_is_host ON players(is_host);
 CREATE INDEX IF NOT EXISTS idx_players_is_participating ON players(is_participating);
 
+-- 1-1. 이미 players 테이블을 쓰고 있는 DB를 위한 마이그레이션 (재실행 안전)
+ALTER TABLE players ADD COLUMN IF NOT EXISTS role TEXT;
+ALTER TABLE players ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE;
+UPDATE players SET is_locked = FALSE WHERE is_locked IS NULL;
+
+-- 예전 버전은 losses 컬럼에 -(mmr + 10000)을 넣어 '점수 고정'을 표현했습니다.
+-- is_locked 컬럼으로 옮기고 실제 전적(losses)은 0으로 복구합니다.
+UPDATE players
+SET is_locked = TRUE,
+    mmr = ABS(losses) - 10000,
+    losses = 0
+WHERE losses <= -10000;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'players_role_check') THEN
+        ALTER TABLE players ADD CONSTRAINT players_role_check
+            CHECK (role IN ('top', 'jungle', 'mid', 'adc', 'support') OR role IS NULL);
+    END IF;
+END $$;
+
 -- 2. Enable Row Level Security (RLS)
 ALTER TABLE players ENABLE ROW LEVEL SECURITY;
 
 -- 3. RLS Policies: Allow anonymous access (since frontend uses anon key)
 --    Frontend uses anon key, so we allow public read/write for simplicity
 --    In production, consider restricting write access
+DROP POLICY IF EXISTS "Public read players" ON players;
+DROP POLICY IF EXISTS "Public insert players" ON players;
+DROP POLICY IF EXISTS "Public update players" ON players;
+DROP POLICY IF EXISTS "Public delete players" ON players;
 CREATE POLICY "Public read players" ON players FOR SELECT USING (true);
 CREATE POLICY "Public insert players" ON players FOR INSERT WITH CHECK (true);
 CREATE POLICY "Public update players" ON players FOR UPDATE USING (true);
 CREATE POLICY "Public delete players" ON players FOR DELETE USING (true);
 
 -- 4. Realtime publication (for live updates in index.html)
-ALTER PUBLICATION supabase_realtime ADD TABLE players;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_publication_tables
+        WHERE pubname = 'supabase_realtime'
+          AND schemaname = 'public'
+          AND tablename = 'players'
+    ) THEN
+        ALTER PUBLICATION supabase_realtime ADD TABLE players;
+    END IF;
+END $$;
 
 -- 5. Helper function: Calculate MMR from tier/rank/LP
 --    Same logic as api/riot/rank.js calculateMMR()
@@ -110,6 +147,13 @@ $$;
 CREATE OR REPLACE FUNCTION update_player_mmr()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
+    -- 수동 고정(is_locked) 상태면 사용자가 입력한 MMR을 그대로 유지
+    IF NEW.is_locked THEN
+        NEW.last_rank_update := NOW();
+        NEW.updated_at := NOW();
+        RETURN NEW;
+    END IF;
+
     -- Only auto-calculate MMR if tier is set (Riot API player)
     IF NEW.tier IS NOT NULL AND NEW.tier != '' AND NEW.tier != 'UNRANKED' THEN
         NEW.mmr := calculate_mmr(NEW.tier, NEW.rank, NEW.league_points);
