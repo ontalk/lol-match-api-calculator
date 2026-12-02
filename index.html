@@ -325,11 +325,17 @@
             <div class="riot-link-row" style="margin-top: 0;">
                 <input type="text" class="riot-gn" id="lookupName" placeholder="게임명 (예: Hide on bush)" autocomplete="off">
                 <input type="text" class="riot-tl" id="lookupTag" placeholder="KR1" maxlength="5">
+                <select id="lookupCount" title="조회할 최근 경기 수" style="flex-shrink:0; padding:10px 12px; font-size:13px; border-radius:var(--radius-md); background:var(--bg-base); border:1px solid var(--border-color); color:var(--text-main);">
+                    <option value="20" selected>최근 20경기</option>
+                    <option value="5">최근 5경기</option>
+                    <option value="50">최근 50경기</option>
+                    <option value="100">최근 100경기</option>
+                </select>
                 <button onclick="window.lookupProfile()" id="lookupBtn">조회</button>
             </div>
             <p class="muted" style="margin: 8px 0 0; font-size: 11px;">
-                모스트 3 챔피언 · 솔로/자유 랭크 · 최근 5경기 요약<br>
-                (Riot API · 같은 계정은 10분간 캐시되어 호출 한도를 아낍니다)
+                모스트 3 챔피언 · 솔로/자유 랭크 · 선택한 경기 수의 승률/KDA 요약<br>
+                (Riot API · 같은 계정은 10분간 캐시되어 호출 한도를 아낍니다 · 100경기는 상세 조회 100회)
             </p>
             <div id="lookupResult" style="margin-top: 12px;"></div>
         </div>
@@ -823,10 +829,16 @@
 
             const recent = p.recent || {};
             const games = recent.list || [];
-            const resultBadges = games.map(g => {
+            // 승패 배지는 최근 20경기만 그리고 나머지는 +N으로 요약합니다.
+            const MAX_BADGES = 20;
+            const shownGames = games.slice(0, MAX_BADGES);
+            const hiddenGames = games.length - shownGames.length;
+            const resultBadges = shownGames.map(g => {
                 const title = `${escapeHtml(g.championName || '')} ${g.kills}/${g.deaths}/${g.assists}`.trim();
                 return `<span title="${title}" style="width:22px; height:22px; border-radius:5px; display:inline-flex; align-items:center; justify-content:center; font-size:10px; font-weight:800; background:${g.win ? 'rgba(16,185,129,0.18)' : 'rgba(239,68,68,0.18)'}; color:${g.win ? 'var(--success)' : 'var(--danger)'}; border:1px solid ${g.win ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.4)'};">${g.win ? 'W' : 'L'}</span>`;
-            }).join('');
+            }).join('') + (hiddenGames > 0
+                ? `<span style="height:22px; padding:0 6px; border-radius:5px; display:inline-flex; align-items:center; font-size:10px; font-weight:700; color:var(--text-muted); background:var(--bg-hover);">+${hiddenGames}</span>`
+                : '');
 
             const recentWinRate = recent.games ? Math.round((recent.wins / recent.games) * 100) : null;
 
@@ -855,14 +867,19 @@
 
                 <div style="margin-top:12px; padding:10px; background:var(--bg-base); border-radius:var(--radius-md); border:1px solid var(--border-color);">
                     <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-                        <span style="font-size:12px; color:var(--text-muted);">최근 ${recent.games || 0}경기${recentWinRate !== null ? ` · ${recent.wins || 0}승 ${recent.losses || 0}패 (${recentWinRate}%)` : ''}</span>
-                        <span style="display:flex; gap:4px;">${resultBadges || '<span class="muted" style="font-size:12px;">전적 없음</span>'}</span>
+                        <span style="font-size:12px; color:var(--text-muted);">최근 ${recent.games || 0}경기${recent.partial ? ' (일부)' : ''}${recentWinRate !== null ? ` · ${recent.wins || 0}승 ${recent.losses || 0}패 (${recentWinRate}%)` : ''}</span>
+                        <span style="display:flex; gap:4px; flex-wrap:wrap; justify-content:flex-end;">${resultBadges || '<span class="muted" style="font-size:12px;">전적 없음</span>'}</span>
                     </div>
                     <div style="display:flex; gap:16px; margin-top:6px; font-size:12px; flex-wrap:wrap;">
                         <span style="color:var(--text-muted);">평균 KDA <b style="color:var(--text-main);">${recent.avgKda !== null && recent.avgKda !== undefined ? Number(recent.avgKda).toFixed(2) : '-'}</b></span>
+                        <span style="color:var(--text-muted);">총 K/D/A <b style="color:var(--text-main);">${recent.totalKills ?? 0}/${recent.totalDeaths ?? 0}/${recent.totalAssists ?? 0}</b> (${recent.totalKda !== null && recent.totalKda !== undefined ? Number(recent.totalKda).toFixed(2) : '-'})</span>
                         <span style="color:var(--text-muted);">평균 CS <b style="color:var(--text-main);">${recent.avgCs !== null && recent.avgCs !== undefined ? Math.round(recent.avgCs) : '-'}</b></span>
                     </div>
                 </div>`;
+        }
+
+        function lookupGameCount() {
+            return Number(document.getElementById('lookupCount')?.value) || 20;
         }
 
         // 조회 카드로 스크롤 (명단에서 계정을 눌렀을 때 결과가 보이도록)
@@ -908,7 +925,7 @@
             }
 
             await fetchLookupProfile(
-                { gameName, tagLine },
+                { gameName, tagLine, count: lookupGameCount() },
                 document.getElementById('lookupBtn'),
                 document.getElementById('lookupResult')
             );
@@ -928,7 +945,7 @@
 
             focusLookupCard();
             await fetchLookupProfile(
-                { puuid: player.puuid },
+                { puuid: player.puuid, count: lookupGameCount() },
                 document.getElementById('lookupBtn'),
                 document.getElementById('lookupResult')
             );
