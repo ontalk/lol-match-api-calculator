@@ -319,6 +319,21 @@
             </div>
         </div>
 
+        <!-- 🔎 게임명#태그 전적 조회 (모스트 3 + 랭크/최근 전적) -->
+        <div class="card">
+            <h2>🔎 전적 조회</h2>
+            <div class="riot-link-row" style="margin-top: 0;">
+                <input type="text" class="riot-gn" id="lookupName" placeholder="게임명 (예: Hide on bush)" autocomplete="off">
+                <input type="text" class="riot-tl" id="lookupTag" placeholder="KR1" maxlength="5">
+                <button onclick="window.lookupProfile()" id="lookupBtn">조회</button>
+            </div>
+            <p class="muted" style="margin: 8px 0 0; font-size: 11px;">
+                모스트 3 챔피언 · 솔로/자유 랭크 · 최근 5경기 요약<br>
+                (Riot API · 같은 계정은 10분간 캐시되어 호출 한도를 아낍니다)
+            </p>
+            <div id="lookupResult" style="margin-top: 12px;"></div>
+        </div>
+
         <div class="section-row">
             <!-- 1. 전체 명단 카드 -->
             <div class="card fixed-height-card">
@@ -574,7 +589,11 @@
                 ? `<img src="https://ddragon.leagueoflegends.com/cdn/14.14.1/img/profileicon/${p.profile_icon_id}.png" alt="">` 
                 : '👤';
             
-            const tagStr = p.game_name && p.tag_line ? `<span class="player-tag">${p.game_name}#${p.tag_line}</span>` : '';
+            // 라이엇 계정이 연결된 플레이어는 태그를 눌러 전적을 바로 볼 수 있습니다.
+            const tagClick = p.puuid ? ` onclick="window.lookupPlayerStats('${p.id}')" title="전적 보기" style="cursor:pointer; text-decoration:underline dotted;"` : '';
+            const tagStr = p.game_name && p.tag_line
+                ? `<span class="player-tag"${tagClick}>${p.game_name}#${p.tag_line}</span>`
+                : '';
             
             let badges = '';
             if (p.role && p.role !== 'none') {
@@ -746,6 +765,174 @@
             const map = { IRON: '아이언', BRONZE: '브론즈', SILVER: '실버', GOLD: '골드', PLATINUM: '플래', EMERALD: '에메', DIAMOND: '다이아', MASTER: '마스터', GRANDMASTER: '그마', CHALLENGER: '챌린저', UNRANKED: '언랭' };
             return map[t] || t;
         }
+
+        // ========== 🔎 전적 조회 (모스트 3 + 랭크/최근 전적) 렌더링 ==========
+        function championInfoById(champId) {
+            const key = String(champId);
+            return championList.find(c => c.key === key) || null;
+        }
+
+        // 모스트 챔피언 타일 1개 (숙련도 레벨 + 숙련도 점수)
+        function championTileHTML(champ, rank) {
+            const info = championInfoById(champ.championId);
+            const version = championVersion || FALLBACK_VERSION;
+            const name = info ? info.name : `챔피언 ${champ.championId}`;
+            const img = info
+                ? `<img src="https://ddragon.leagueoflegends.com/cdn/${version}/img/champion/${info.img}" alt="" style="width:44px; height:44px; border-radius:8px; object-fit:cover; flex-shrink:0;">`
+                : '<div style="width:44px; height:44px; border-radius:8px; background:var(--bg-hover); display:flex; align-items:center; justify-content:center; flex-shrink:0;">🏆</div>';
+
+            return `
+                <div style="display:flex; align-items:center; gap:8px; flex:1 1 190px; min-width:0; background:var(--bg-base); border:1px solid var(--border-color); border-radius:var(--radius-md); padding:8px;">
+                    <span style="color:var(--warning); font-weight:800; font-size:12px; flex-shrink:0;">${rank}</span>
+                    ${img}
+                    <div style="min-width:0;">
+                        <div style="font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(name)}</div>
+                        <div style="font-size:11px; color:var(--text-muted);">숙련도 ${champ.level || 0} · ${Number(champ.points || 0).toLocaleString()}점</div>
+                    </div>
+                </div>`;
+        }
+
+        // 랭크 한 줄 (티어/랭크 · LP · 승패/승률)
+        function rankLineHTML(label, r) {
+            if (!r || !r.tier || r.tier === 'UNRANKED') {
+                return `<div style="display:flex; justify-content:space-between; gap:10px; font-size:13px;"><span style="color:var(--text-muted);">${label}</span><span style="color:var(--text-muted);">언랭크</span></div>`;
+            }
+            const total = (r.wins || 0) + (r.losses || 0);
+            const rate = total > 0 ? Math.round((r.wins / total) * 100) : null;
+
+            return `
+                <div style="display:flex; justify-content:space-between; align-items:baseline; gap:10px; font-size:13px;">
+                    <span style="color:var(--text-muted); flex-shrink:0;">${label}</span>
+                    <span style="text-align:right; min-width:0;">
+                        <b class="tier-${String(r.tier).toLowerCase()}">${formatTier(r.tier)} ${r.rank || ''}</b>
+                        <span style="color:var(--warning); font-weight:700;"> ${r.leaguePoints || 0}LP</span>
+                        <span style="color:var(--text-muted); font-size:11px;"> · ${r.wins || 0}승 ${r.losses || 0}패${rate !== null ? ` (${rate}%)` : ''}</span>
+                    </span>
+                </div>`;
+        }
+
+        function renderLookupProfile(p) {
+            const el = document.getElementById('lookupResult');
+            const version = championVersion || FALLBACK_VERSION;
+            const avatar = p.profileIconId !== null && p.profileIconId !== undefined
+                ? `<img src="https://ddragon.leagueoflegends.com/cdn/${version}/img/profileicon/${p.profileIconId}.png" alt="">`
+                : '👤';
+            const fullName = (p.gameName && p.tagLine)
+                ? `${escapeHtml(p.gameName)}#${escapeHtml(p.tagLine)}`
+                : escapeHtml(p.gameName || '이름 없음');
+
+            const recent = p.recent || {};
+            const games = recent.list || [];
+            const resultBadges = games.map(g => {
+                const title = `${escapeHtml(g.championName || '')} ${g.kills}/${g.deaths}/${g.assists}`.trim();
+                return `<span title="${title}" style="width:22px; height:22px; border-radius:5px; display:inline-flex; align-items:center; justify-content:center; font-size:10px; font-weight:800; background:${g.win ? 'rgba(16,185,129,0.18)' : 'rgba(239,68,68,0.18)'}; color:${g.win ? 'var(--success)' : 'var(--danger)'}; border:1px solid ${g.win ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.4)'};">${g.win ? 'W' : 'L'}</span>`;
+            }).join('');
+
+            const recentWinRate = recent.games ? Math.round((recent.wins / recent.games) * 100) : null;
+
+            el.innerHTML = `
+                <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                    <div class="player-avatar" style="width:48px; height:48px;">${avatar}</div>
+                    <div style="flex:1; min-width:0;">
+                        <div style="font-weight:700; font-size:15px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${fullName}</div>
+                        <div style="font-size:12px; color:var(--text-muted);">레벨 ${p.summonerLevel ?? '-'}</div>
+                    </div>
+                </div>
+
+                <div style="display:flex; flex-direction:column; gap:4px; margin-top:12px; padding:10px; background:var(--bg-base); border-radius:var(--radius-md); border:1px solid var(--border-color);">
+                    ${rankLineHTML('솔로 랭크', p.solo)}
+                    ${rankLineHTML('자유 랭크', p.flex)}
+                </div>
+
+                <div style="margin-top:12px;">
+                    <div style="font-size:12px; color:var(--text-muted); margin-bottom:6px;">🔥 모스트 3 챔피언 (숙련도 순)</div>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                        ${(p.topChampions && p.topChampions.length)
+                            ? p.topChampions.map((c, idx) => championTileHTML(c, idx + 1)).join('')
+                            : '<span class="muted" style="font-size:12px;">숙련도 정보가 없습니다.</span>'}
+                    </div>
+                </div>
+
+                <div style="margin-top:12px; padding:10px; background:var(--bg-base); border-radius:var(--radius-md); border:1px solid var(--border-color);">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <span style="font-size:12px; color:var(--text-muted);">최근 ${recent.games || 0}경기${recentWinRate !== null ? ` · ${recent.wins || 0}승 ${recent.losses || 0}패 (${recentWinRate}%)` : ''}</span>
+                        <span style="display:flex; gap:4px;">${resultBadges || '<span class="muted" style="font-size:12px;">전적 없음</span>'}</span>
+                    </div>
+                    <div style="display:flex; gap:16px; margin-top:6px; font-size:12px; flex-wrap:wrap;">
+                        <span style="color:var(--text-muted);">평균 KDA <b style="color:var(--text-main);">${recent.avgKda !== null && recent.avgKda !== undefined ? Number(recent.avgKda).toFixed(2) : '-'}</b></span>
+                        <span style="color:var(--text-muted);">평균 CS <b style="color:var(--text-main);">${recent.avgCs !== null && recent.avgCs !== undefined ? Math.round(recent.avgCs) : '-'}</b></span>
+                    </div>
+                </div>`;
+        }
+
+        // 조회 카드로 스크롤 (명단에서 계정을 눌렀을 때 결과가 보이도록)
+        function focusLookupCard() {
+            const card = document.getElementById('lookupResult')?.closest('.card');
+            if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+
+        async function fetchLookupProfile(payload, btn, resultEl) {
+            btn.disabled = true;
+            btn.innerHTML = '<span class="loading"></span>';
+            resultEl.innerHTML = '<p class="muted" style="font-size:12px;">조회 중...</p>';
+
+            try {
+                const resp = await fetch('/api/riot/profile', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok) throw new Error(data.error || '조회 실패');
+
+                // 챔피언 이름/초상화 매핑용 목록이 아직 없으면 먼저 로드
+                if (!championList.length) await loadChampions();
+
+                renderLookupProfile(data.profile || {});
+            } catch (err) {
+                resultEl.innerHTML = `<p class="muted" style="font-size:12px; color:var(--danger);">${escapeHtml(err.message)}</p>`;
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '조회';
+            }
+        }
+
+        window.lookupProfile = async function() {
+            const nameEl = document.getElementById('lookupName');
+            const tagEl = document.getElementById('lookupTag');
+
+            const gameName = (nameEl.value || '').trim();
+            const tagLine = (tagEl.value || '').trim().toUpperCase();
+
+            if (!gameName || !tagLine) {
+                return window.showToast('게임명과 태그를 입력하세요. (예: Hide on bush / KR1)', 'warning');
+            }
+
+            await fetchLookupProfile(
+                { gameName, tagLine },
+                document.getElementById('lookupBtn'),
+                document.getElementById('lookupResult')
+            );
+        };
+
+        // 이미 명단에 등록된 라이엇 계정의 전적 보기 (명단의 게임명#태그 클릭)
+        window.lookupPlayerStats = async function(playerId) {
+            const player = allPlayersCache.find(p => p.id === playerId);
+            if (!player || !player.puuid) {
+                return window.showToast('라이엇 계정이 연결된 플레이어만 전적을 볼 수 있습니다.', 'warning');
+            }
+
+            const nameEl = document.getElementById('lookupName');
+            const tagEl = document.getElementById('lookupTag');
+            nameEl.value = player.game_name || '';
+            tagEl.value = player.tag_line || '';
+
+            focusLookupCard();
+            await fetchLookupProfile(
+                { puuid: player.puuid },
+                document.getElementById('lookupBtn'),
+                document.getElementById('lookupResult')
+            );
+        };
 
         // ========== 액션 함수들 ==========
         window.addPlayer = async function() {
